@@ -1,0 +1,58 @@
+name: Windows checks
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  powershell:
+    runs-on: windows-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: PSScriptAnalyzer 1.25.0
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          Save-PSResource -Name PSScriptAnalyzer -Version 1.25.0 -Repository PSGallery -TrustRepository -Path $env:RUNNER_TEMP
+          Import-Module "$env:RUNNER_TEMP/PSScriptAnalyzer/1.25.0/PSScriptAnalyzer.psd1"
+          $scripts = @(git ls-files '*.ps1')
+          if (!$scripts.Count) { throw 'No scripts found' }
+          $issues = @(foreach ($script in $scripts) { Invoke-ScriptAnalyzer -Path $script })
+          $issues | Format-Table RuleName, Severity, ScriptName, Line -AutoSize
+          $errors = @($issues | Where-Object Severity -eq 'Error')
+          $warnings = @($issues | Where-Object Severity -eq 'Warning')
+          "PowerShell: $($scripts.Count) files, $($errors.Count) errors, $($warnings.Count) warnings" | Tee-Object -FilePath $env:GITHUB_STEP_SUMMARY
+          if ($errors.Count -or $warnings.Count) { throw 'PowerShell findings' }
+  storage:
+    runs-on: windows-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.13'
+      - name: Versions, encryption, contention and access
+        run: python -I -S -B -X utf8 test_hub.py
+      - name: Crash, replay, concurrent writes and network guard
+        run: python -I -S -B -X utf8 test_monitor.py
+  lifecycle:
+    runs-on: windows-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.13'
+      - name: Install isolated fixture
+        run: ./install-monitor.ps1 -TestInstance -Clients codex
+      - name: ACL, client selection, pause, recovery and uninstall
+        run: ./test-lifecycle.ps1

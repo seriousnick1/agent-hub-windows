@@ -1,0 +1,50 @@
+name: CodeQL
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  analysis:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: read
+      security-events: write
+      actions: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: github/codeql-action/init@536ab0cf61cdc964bbc218ac93b5274e7c297b2c # v4
+        with:
+          languages: python
+          build-mode: none
+          queries: security-extended
+      - uses: github/codeql-action/analyze@536ab0cf61cdc964bbc218ac93b5274e7c297b2c # v4
+        with:
+          output: sarif
+          upload: always
+      - name: Require zero reported CodeQL results
+        run: |
+          python - <<'PY'
+          from pathlib import Path
+          import json, os
+          paths = list(Path("sarif").rglob("*.sarif"))
+          if not paths:
+              raise SystemExit("No SARIF files")
+          runs = [r for p in paths for r in json.loads(p.read_bytes())["runs"]]
+          if not runs:
+              raise SystemExit("No CodeQL runs")
+          results = [r for run in runs for r in run.get("results", [])]
+          msg = f"Python CodeQL security-extended: {len(results)} reported results"
+          print(msg)
+          with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as out:
+              print(msg, file=out)
+          for r in results:
+              print(r.get("ruleId"),r.get("level"))
+          if results:
+              raise SystemExit(1)
+          PY

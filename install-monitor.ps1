@@ -1,4 +1,5 @@
 #requires -Version 7.0
+[CmdletBinding(SupportsShouldProcess)]
 param(
   [ValidateSet('install','pause','resume','select','remove')][string]$Action='install',
   [string]$Clients='',
@@ -11,6 +12,7 @@ $label=if($TestInstance){'Agent Hub Test'}else{'Agent Hub'}
 $base=[Environment]::GetFolderPath('LocalApplicationData')
 $dir=Join-Path $base $specimen
 $task="$label Monitor $env:USERNAME"
+if(!$PSCmdlet.ShouldProcess($dir, $Action)){ return }
 $startup=[Environment]::GetFolderPath('Startup')
 $menu=Join-Path ([Environment]::GetFolderPath('Programs')) "$label.lnk"
 $auto=Join-Path $startup "$label.lnk"
@@ -26,7 +28,10 @@ function Assert-RealDirectory([string]$path){
         throw "Unexpected directory: $path"
     }
 }
-function Set-PrivateDirectory([string]$path){
+function Set-PrivateDirectory {
+    [CmdletBinding(SupportsShouldProcess)]
+    param([string]$path)
+    if(!$PSCmdlet.ShouldProcess($path, 'private directory ACL')){ return }
     $acl=[Security.AccessControl.DirectorySecurity]::new()
     $acl.SetAccessRuleProtection($true,$false)
     foreach($sid in @([Security.Principal.WindowsIdentity]::GetCurrent().User.Value,'S-1-5-18','S-1-5-32-544')){
@@ -36,7 +41,10 @@ function Set-PrivateDirectory([string]$path){
     Set-Acl -LiteralPath $path -AclObject $acl
     if(!(Get-Acl -LiteralPath $path).AreAccessRulesProtected){throw 'ACL verification failed'}
 }
-function Set-HubLink($file,$arguments){
+function Set-HubLink {
+    [CmdletBinding(SupportsShouldProcess)]
+    param($file,$arguments)
+    if(!$PSCmdlet.ShouldProcess($file, 'create shortcut')){ return }
     $sc=$ws.CreateShortcut($file)
     if((Test-Path -LiteralPath $file) -and $sc.Arguments -ne $arguments){ throw "Unrelated shortcut $file" }
     $sc.TargetPath=$pythonw
@@ -46,6 +54,9 @@ function Set-HubLink($file,$arguments){
     $sc.Save()
 }
 function Stop-HubRuntime {
+    [CmdletBinding(SupportsShouldProcess)]
+    param()
+    if(!$PSCmdlet.ShouldProcess($task, 'stop monitor')){ return }
     $job=Get-ScheduledTask -TaskName $task -ErrorAction SilentlyContinue
     if($job){
         if($job.Actions.Count -ne 1 -or $job.Actions.Arguments -ne $argsWatch){throw 'Unrelated scheduled task'}
@@ -68,6 +79,9 @@ function Stop-HubRuntime {
     }
 }
 function Start-HubRuntime {
+    [CmdletBinding(SupportsShouldProcess)]
+    param()
+    if(!$PSCmdlet.ShouldProcess($task, 'start monitor')){ return }
     $act=New-ScheduledTaskAction -Execute $pythonw -Argument $argsWatch -WorkingDirectory $dir
     $trigger=New-ScheduledTaskTrigger -Once -At (Get-Date).AddMinutes(1) -RepetitionInterval (New-TimeSpan -Minutes 2)
     $set=New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -StartWhenAvailable -ExecutionTimeLimit ([TimeSpan]::Zero) -MultipleInstances IgnoreNew
