@@ -1,0 +1,64 @@
+name: Release integrity
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Published immutable release (vX.Y.Z)
+        required: true
+        type: string
+permissions:
+  contents: read
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    steps:
+      - name: Authenticate immutable release and assets
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.event.release.tag_name || inputs.tag }}
+        run: |
+          set -euo pipefail
+          [[ "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          test "$(gh api "repos/$GITHUB_REPOSITORY/releases/tags/$TAG" --jq '.immutable and (.draft|not)')" = true
+          gh release verify "$TAG" --repo "$GITHUB_REPOSITORY"
+          for name in AgentHub-Windows.tar.gz install-monitor.ps1 SHA256SUMS; do
+            gh release download "$TAG" -R "$GITHUB_REPOSITORY" -p "$name"
+            gh release verify-asset "$TAG" "$name" -R "$GITHUB_REPOSITORY"
+          done
+          gh api "repos/$GITHUB_REPOSITORY/commits/$TAG" --jq '.sha,.commit.verification.verified' > commit-info
+          test "$(tail -1 commit-info)" = true
+          gh api "repos/$GITHUB_REPOSITORY/git/trees/$(head -1 commit-info)" > tree.json
+          python3 -I - <<'PY'
+          import hashlib, json, os, tarfile
+          from pathlib import Path
+          files = {f["path"]: f["sha"] for f in json.loads(Path("tree.json").read_bytes())["tree"]
+                   if f["type"]=="blob" and f["mode"]=="100644"}
+          expected = set("AGENTS.md README.md START.md hub.py install-monitor.ps1 manage.py monitor.py panel.py privacy.py sources.py vault.py watch_events.py".split())
+          archive = Path("AgentHub-Windows.tar.gz")
+          values = {archive.name: hashlib.sha256(archive.read_bytes()).hexdigest()}
+          with tarfile.open(archive, "r:gz") as tar:
+              for f in tar:
+                  if f.isdir() and f.name=="AgentHub-Windows":
+                      continue
+                  name = f.name.removeprefix("AgentHub-Windows/")
+                  if not f.isfile() or name not in expected or f.name!="AgentHub-Windows/"+name or name in values:
+                      raise ValueError(f.name)
+                  data = tar.extractfile(f).read()
+                  if hashlib.sha1(b"blob "+str(len(data)).encode()+b"\0"+data).hexdigest()!=files[name]:
+                      raise ValueError("Git mismatch: "+name)
+                  if name=="install-monitor.ps1" and data!=Path(name).read_bytes():
+                      raise ValueError("Installer mismatch")
+                  values[name]=hashlib.sha256(data).hexdigest()
+          if set(values)!=(expected | {archive.name}):
+              raise ValueError("Missing files")
+          if sorted(Path("SHA256SUMS").read_text().splitlines())!=sorted(f"{sha}  {name}" for name,sha in values.items()):
+              raise ValueError("Invalid manifest")
+          print("PASS: verified release attestation, signed commit, 12 files and 13 SHA-256 values")
+          with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as out:
+              print("Verified",os.environ["TAG"],Path("commit-info").read_text().splitlines()[0],file=out)
+              for name,sha in sorted(values.items()):
+                  print(f"- {name}: {sha}",file=out)
+          PY
