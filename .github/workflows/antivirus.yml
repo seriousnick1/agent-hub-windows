@@ -1,0 +1,31 @@
+name: ClamAV
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  scan:
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Scan tracked files in a read-only offline container
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/scan"
+          git archive HEAD | tar -xf - -C "$RUNNER_TEMP/scan"
+          cd "$RUNNER_TEMP/scan"
+          find . -type f -print | sort
+          expected=$(find . -type f | wc -l)
+          image=clamav/clamav@sha256:46eb6eaa5c37f92e472b9347090a5bb09f6d2ed57a0fce36af0843ddea98eddd
+          docker run --rm --network none --cap-drop ALL --security-opt no-new-privileges \
+            -v "$PWD:/scan:ro" --entrypoint clamscan "$image" --recursive /scan | tee "$RUNNER_TEMP/av.log"
+          grep -Eq '^Infected files: 0$' "$RUNNER_TEMP/av.log"
+          grep -Eq "^Scanned files: $expected$" "$RUNNER_TEMP/av.log"
+          sed -n '/SCAN SUMMARY/,$p' "$RUNNER_TEMP/av.log" >> "$GITHUB_STEP_SUMMARY"

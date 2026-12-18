@@ -1,0 +1,95 @@
+name: VirusTotal release
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Published immutable release (vX.Y.Z)
+        required: true
+        type: string
+permissions:
+  contents: read
+concurrency: vt-public-releases
+jobs:
+  scan:
+    if: github.event_name == 'release' || github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 18
+    steps:
+      - name: Fetch and authenticate only public release files
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.event.release.tag_name || inputs.tag }}
+        run: |
+          set -euo pipefail
+          [[ "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          test "$(gh api "repos/$GITHUB_REPOSITORY/releases/tags/$TAG" --jq '.immutable and (.draft|not)')" = true
+          gh release verify "$TAG" --repo "$GITHUB_REPOSITORY"
+          for name in AgentHub-Windows.tar.gz install-monitor.ps1 SHA256SUMS; do
+            gh release download "$TAG" -R "$GITHUB_REPOSITORY" -p "$name"
+            gh release verify-asset "$TAG" "$name" -R "$GITHUB_REPOSITORY"
+          done
+          grep -E '^[a-f0-9]{64}  (AgentHub-Windows\.tar\.gz|install-monitor\.ps1)$' SHA256SUMS > expected
+          test "$(wc -l < expected)" = 2
+          sha256sum --strict -c expected
+          echo "Release $TAG" >> "$GITHUB_STEP_SUMMARY"
+      - name: Scan immutable archive and installer
+        env:
+          VT_API_KEY: ${{ secrets.VT_API_KEY }}
+        run: |
+          python3 -I - <<'PY'
+          import hashlib, json, os, sys, time, urllib.request, uuid
+          from pathlib import Path
+          from urllib.parse import quote
+
+          key = os.environ.get("VT_API_KEY")
+          def note(message):
+              print(message, flush=True)
+              with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as out:
+                  print(message + "\n", file=out)
+          if not key:
+              note("NOT SCANNED: VT_API_KEY is missing. No VirusTotal verdict.")
+              sys.exit(1)
+
+          class NoRedirect(urllib.request.HTTPRedirectHandler):
+              def redirect_request(self, *args):
+                  raise RuntimeError("Unexpected redirect")
+          opener = urllib.request.build_opener(NoRedirect)
+          def call(path, body=None, content_type=None):
+              req = urllib.request.Request("https://www.virustotal.com/api/v3/" + path, data=body)
+              req.add_header("x-apikey", key)
+              if content_type:
+                  req.add_header("Content-Type", content_type)
+              with opener.open(req, timeout=50) as res:
+                  return json.load(res)
+          failed = False
+          for name in ("AgentHub-Windows.tar.gz", "install-monitor.ps1"):
+              data = Path(name).read_bytes()
+              if not 0 < len(data) < 32000000:
+                  raise ValueError("Unexpected asset size")
+              sha = hashlib.sha256(data).hexdigest()
+              note(f"[{name} / {sha}](https://www.virustotal.com/gui/file/{sha})")
+              boundary = uuid.uuid4().hex
+              body = (f'--{boundary}\r\nContent-Disposition: form-data; name="file"; filename="{name}"\r\n'
+                      'Content-Type: application/octet-stream\r\n\r\n').encode()
+              body += data + f"\r\n--{boundary}--\r\n".encode()
+              analysis = call("files", body, "multipart/form-data; boundary="+boundary)["data"]["id"]
+              for attempt in range(18):
+                  time.sleep(20)
+                  report = call("analyses/"+quote(analysis, safe=""))
+                  attr = report["data"]["attributes"]
+                  if attr["status"] == "completed":
+                      if report["meta"]["file_info"]["sha256"] != sha:
+                          raise RuntimeError("Report digest mismatch")
+                      stats = attr["stats"]
+                      note("VirusTotal engines: " + json.dumps(stats, sort_keys=True))
+                      if stats["malicious"] or stats["suspicious"] or not (stats["undetected"]+stats["harmless"]):
+                          failed = True
+                      break
+              else:
+                  note("INCOMPLETE: timeout; no final report")
+                  failed = True
+              time.sleep(16)
+          sys.exit(int(failed))
+          PY
